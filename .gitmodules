@@ -12,3 +12,6 @@
 	path = src/demo_ar_follow_the_leader
 	url = https://github.com/robotont-demos/demo_ar_follow_the_leader.git
 	branch = jazzy
+[submodule "src/robotont_msgs"]
+	path = src/robotont_msgs
+	url = https://github.com/robotont/robotont_msgs.git
