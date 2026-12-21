@@ -14,33 +14,21 @@ from robotont_msgs.msg import LedModuleMode
 class State(Enum):
 	SEARCHING = 0
 	APPROACHING = 1
-	EXECUTING = 2
+	EVALUATING = 2
 	DONE = 3
-
-KNOWN_IDS = {
-	53: np.pi / 2,
-	54: -np.pi / 2
-}
 
 MAX_LIN_VEL = 0.2
 MAX_ANG_VEL = 0.2
 
 # Searching
-SEARCH_ANG_VEL = 0.2
+SEARCH_ANG_VEL = 0.4
+IGNORE_RADIUS = 0.3
 
 # Approaching
 LOST_TIMEOUT = 2.0
 GOAL_TOLERANCE = 0.1
 ANGLE_TOLERANCE = 0.1
 GOAL_DIST_FROM_MARKER = 0.5
-
-# Executing
-K_P = 1
-
-
-def wrap_angle(angle):
-	return (angle + np.pi) % (2 * np.pi) - np.pi
-
 
 def clip(val, min_val, max_val):
 	return min(max(min_val, val), max_val)
@@ -59,6 +47,15 @@ class ArNavigatingNode(Node):
 		super().__init__('ar_navigate')
 
 		# Declarations
+		self.declare_parameter('marker_left', 0)
+		self.declare_parameter('marker_right', 1)
+		self.declare_parameter('marker_done', 2)
+
+		marker_left =  self.get_parameter('marker_left').value
+		marker_right =  self.get_parameter('marker_right').value
+		marker_done =  self.get_parameter('marker_done').value
+
+		# Declarations TEMP (to be changed using namespaces)
 		self.declare_parameter('odom_topic', '/odom')
 		self.declare_parameter('cmd_vel_topic', '/cmd_vel')
 		self.declare_parameter('led_mode_topic', '/led_mode')
@@ -78,13 +75,58 @@ class ArNavigatingNode(Node):
 
 		# Variables
 		self.state = State.SEARCHING
+		self.last_state = -1
+
+		self.known_ids = {
+			# 'marker': spin_dir
+			marker_left: 1.0, 
+			marker_right: -1.0,
+			marker_done: 0.0
+		}
 
 		self.markers = {}
 		self.target_marker_id = -1
 		self.marker_last_seen = 0.0
+		self.marker_to_ignore = {
+			'id': -1,
+			'x': 0.0,
+			'y': 0.0
+		}
 
-		self.goal_yaw = 0.0
+		self.spin_dir = 1.0
+
 		self.current_yaw = 0.0
+		self.current_x = 0.0
+		self.current_y = 0.0
+
+
+	#################
+	#### HELPERS ####
+	#################
+
+	def marker_to_world_xy(self, position):
+		pose_ros = cam_to_ros([position.x, position.y, position.z])
+		
+		sin_theta = np.sin(self.current_yaw)
+		cos_theta = np.cos(self.current_yaw)
+
+		x_world = self.current_x + pose_ros[0] * cos_theta - pose_ros[1] * sin_theta
+		y_world = self.current_y + pose_ros[0] * sin_theta + pose_ros[1] * cos_theta
+
+		return x_world, y_world
+
+
+	def is_marker_ignored(self, marker_id, position):
+		if marker_id != self.marker_to_ignore['id']:
+			return False
+
+		marker_x, marker_y = self.marker_to_world_xy(position)
+		distance = np.linalg.norm([
+			marker_x - self.marker_to_ignore['x'],
+			marker_y - self.marker_to_ignore['y'],
+		])
+
+		return distance < IGNORE_RADIUS
 
 
 	#################
@@ -93,12 +135,12 @@ class ArNavigatingNode(Node):
 
 	def marker_callback(self, msg):
 		for marker in msg.markers:
-			self.markers[marker.marker_id] = marker.pose
+			if not self.is_marker_ignored(marker.marker_id, marker.pose.position):
+				self.markers[marker.marker_id] = marker.pose
 
 
 	def odom_callback(self, msg):
 		orientation = msg.pose.pose.orientation
-
 		_, _, self.current_yaw = euler_from_quaternion([
 			orientation.x,
 			orientation.y,
@@ -106,28 +148,29 @@ class ArNavigatingNode(Node):
 			orientation.w
 		])
 
+		position = msg.pose.pose.position
+		self.current_x = position.x
+		self.current_y = position.y
+
 
 	##############
 	### STATES ###
 	##############
 
 	def search(self) -> State:
-		self.get_logger().info(f'Searching...')
-
-		for marker_id in KNOWN_IDS:
+		for marker_id in self.known_ids:
 			if marker_id in self.markers:
 				self.target_marker_id = marker_id
 				self.marker_last_seen = time.monotonic()
 				return State.APPROACHING
 
 		cmd = Twist()
-		cmd.angular.z = SEARCH_ANG_VEL
+		cmd.angular.z = self.spin_dir * SEARCH_ANG_VEL
 		self.pub_twist.publish(cmd)
 		return State.SEARCHING
 
 
 	def approach(self) -> State:
-		self.get_logger().info(f'Approaching... target_marker_id: {self.target_marker_id}')
 		pose = self.markers.get(self.target_marker_id)
 		cmd = Twist()
 
@@ -164,9 +207,19 @@ class ArNavigatingNode(Node):
 		dist_to_goal = np.linalg.norm(goal_pos[0:2])
 		angle = np.arctan2(marker_position_ros[1], marker_position_ros[0])
 
-		if abs(angle) < ANGLE_TOLERANCE or dist_to_goal < GOAL_TOLERANCE:
+		self.get_logger().info(f'Distance: {dist_to_goal}, angle: {angle}')
+
+		if abs(angle) < ANGLE_TOLERANCE and dist_to_goal < GOAL_TOLERANCE:
 			self.pub_twist.publish(cmd)
-			return State.EXECUTING
+
+			x, y = self.marker_to_world_xy(pose.position)
+			self.marker_to_ignore = {
+				'id': self.target_marker_id,
+				'x': x,
+				'y': y
+			}
+
+			return State.EVALUATING
 
 		cmd.linear.x = clip(goal_pos[0], -MAX_LIN_VEL, MAX_LIN_VEL)
 		cmd.linear.y = clip(goal_pos[1], -MAX_LIN_VEL, MAX_LIN_VEL)
@@ -176,19 +229,24 @@ class ArNavigatingNode(Node):
 		return State.APPROACHING
 
 
-	def execute(self) -> State:
-		self.get_logger().info(f'Executing goal... goal_yaw: {self.goal_yaw}')
+	def evaluate(self) -> State:
+		spin = self.known_ids[self.target_marker_id]
 
-		cmd = Twist()
-		error = wrap_angle(self.goal_yaw - self.current_yaw)
-
-		if abs(error) < ANGLE_TOLERANCE:
-			self.pub_twist.publish(cmd)
+		if spin == 0:
+			self.pub_twist.publish(Twist())
 			return State.DONE
 
-		cmd.angular.z = clip(error * K_P, -MAX_ANG_VEL, MAX_ANG_VEL)
-		self.pub_twist.publish(cmd)
-		return State.EXECUTING
+		self.target_marker_id = -1
+		self.marker_last_seen = 0.0
+		self.spin_dir = spin
+		
+		return State.SEARCHING
+	
+
+	def done(self):
+		# TODO
+		# finish the program?
+		...
 
 
 	##################
@@ -196,35 +254,47 @@ class ArNavigatingNode(Node):
 	##################
 
 	def tick(self):
-		self.get_logger().info(f'In tick, state: {self.state}')
 		if self.state == State.SEARCHING:
-			led_msg = LedModuleMode()
-			led_msg.mode = LedModuleMode.PULSE
-			led_msg.params = [255, 0, 0, 50]
-			self.pub_led.publish(led_msg)
+			if self.last_state != self.state:
+				self.get_logger().info('Searching...')
 
+				led_msg = LedModuleMode()
+				led_msg.mode = LedModuleMode.PULSE
+				led_msg.params = [255, 0, 0, 50]
+				self.pub_led.publish(led_msg)
+
+			self.last_state = self.state
 			self.state = self.search()
 
 		elif self.state == State.APPROACHING:
-			led_msg = LedModuleMode()
-			led_msg.mode = LedModuleMode.PULSE
-			led_msg.params = [0, 255, 0, 50]
-			self.pub_led.publish(led_msg)
+			if self.last_state != self.state:
+				self.get_logger().info(f'Approaching... target_marker_id: {self.target_marker_id}')
 
+				led_msg = LedModuleMode()
+				led_msg.mode = LedModuleMode.PULSE
+				led_msg.params = [0, 255, 0, 50]
+				self.pub_led.publish(led_msg)
+
+			self.last_state = self.state
 			self.state = self.approach()
-			if (self.state is State.EXECUTING):
-				self.goal_yaw = self.current_yaw + KNOWN_IDS[self.target_marker_id]
 
-		elif self.state == State.EXECUTING:
-			led_msg = LedModuleMode()
-			led_msg.mode = LedModuleMode.PULSE
-			led_msg.params = [0, 0, 255, 50]
-			self.pub_led.publish(led_msg)
+		elif self.state == State.EVALUATING:
+			if self.last_state != self.state:
+				self.get_logger().info('Evaluating...')
 
-			self.state = self.execute()
+			self.last_state = self.state
+			self.state = self.evaluate()
 
 		elif self.state == State.DONE:
-			self.state = State.SEARCHING
+			if self.last_state != self.state:
+				self.get_logger().info('Done!')
+
+				led_msg = LedModuleMode()
+				led_msg.mode = LedModuleMode.NONE
+				self.pub_led.publish(led_msg)
+
+			self.last_state = self.state
+			self.state = self.done()
 
 		self.markers.clear()
 
@@ -233,12 +303,11 @@ def main(args=None):
 	rclpy.init(args=args)
 	node = ArNavigatingNode()
 	try:
-		node.get_logger().info('In try')
 		rclpy.spin(node)
 	except KeyboardInterrupt:
 		pass
 	except Exception as e:
-		node.get_logger().info(f'In except: {e}')
+		node.get_logger().error(f"Exception occurred: {e}")
 	finally:
 		node.destroy_node()
 

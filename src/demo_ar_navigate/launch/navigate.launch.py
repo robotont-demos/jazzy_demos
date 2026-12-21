@@ -1,7 +1,9 @@
+import os
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument
 from launch.substitutions import LaunchConfiguration, PythonExpression
 from launch_ros.actions import Node
+from ament_index_python.packages import get_package_share_directory
 
 
 def robot_topic_create(robot_id, topic):
@@ -19,9 +21,9 @@ def generate_launch_description():
 	))
 
 	ld.add_action(DeclareLaunchArgument(
-			'marker_size',
-			default_value='0.1',
-			description='ArUco marker size in meters'
+		'marker_size',
+		default_value='0.1',
+		description='ArUco marker size in meters'
 	))
 
 	# Nodes
@@ -39,11 +41,14 @@ def generate_launch_description():
 	ld.add_action(Node(
 		package='demo_ar_navigate',
 		executable='ar_navigate.py',
-		parameters=[{
-			'odom_topic': robot_topic_create(LaunchConfiguration('robot_id'), 'odom'),
-			'cmd_vel_topic': robot_topic_create(LaunchConfiguration('robot_id'), 'cmd_vel'),
-			'led_mode_topic': robot_topic_create(LaunchConfiguration('robot_id'), 'led_mode')
-		}]
+		parameters=[
+			{
+				'odom_topic': robot_topic_create(LaunchConfiguration('robot_id'), 'odom'),
+				'cmd_vel_topic': robot_topic_create(LaunchConfiguration('robot_id'), 'cmd_vel'),
+				'led_mode_topic': robot_topic_create(LaunchConfiguration('robot_id'), 'led_mode')
+			},
+			os.path.join(get_package_share_directory('demo_ar_navigate'), 'config', 'params.yaml')
+		]
 	))
 
 	return ld
